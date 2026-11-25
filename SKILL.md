@@ -1,6 +1,6 @@
 ---
 name: obsidian-plugin-dev
-description: Use when building, modifying, or publishing Obsidian community plugins. Covers project scaffolding, the Obsidian API, CodeMirror 6 extensions for edit mode, building, testing locally, and community plugin submission.
+description: Use for any work touching the Obsidian plugin API or a .obsidian/plugins folder — building, modifying, debugging, or publishing Obsidian community plugins. Triggers include scaffolding manifest.json/esbuild; Plugin onload/settings/events/commands; CodeMirror 6 edit-mode work (StateField, Decoration, StateEffect, decorations not showing in edit mode, MarkdownPostProcessor only firing in reading view); the ObsidianReviewBot or eslint-plugin-obsidianmd rejecting a submission; community-plugins.json or obsidian-releases PRs; release tag / version errors. Prefer this over a generic TypeScript session whenever the Obsidian API is involved.
 ---
 
 # Obsidian Plugin Development
@@ -41,11 +41,57 @@ src/main.ts           # Entry point — exports default class extending Plugin
 
 ### Build Setup
 
-**package.json devDependencies:** `obsidian`, `esbuild`, `typescript`, `tslib`, `@types/node`
+**package.json devDependencies:** `obsidian`, `esbuild`, `typescript`, `tslib`, `@types/node`, `eslint`, `eslint-plugin-obsidianmd`, `@typescript-eslint/parser`, `@typescript-eslint/eslint-plugin`
 
 **esbuild must externalize:** `obsidian`, `electron`, all `@codemirror/*`, all `@lezer/*`, and Node builtins. Format must be `cjs`.
 
 Use the [official sample plugin](https://github.com/obsidianmd/obsidian-sample-plugin) `esbuild.config.mjs` and `tsconfig.json` as-is.
+
+### Linting with eslint-plugin-obsidianmd
+
+**Always set up the [Obsidian ESLint plugin](https://github.com/obsidianmd/eslint-plugin) before submitting for review.** The ObsidianReviewBot runs these same rules — catching issues locally saves round-trips.
+
+Install: `npm install --save-dev eslint eslint-plugin-obsidianmd @typescript-eslint/parser @typescript-eslint/eslint-plugin`
+
+**eslint.config.mjs:**
+```javascript
+import tsparser from "@typescript-eslint/parser";
+import { defineConfig } from "eslint/config";
+import obsidianmd from "eslint-plugin-obsidianmd";
+
+export default defineConfig([
+  ...obsidianmd.configs.recommended,
+  {
+    files: ["**/*.ts"],
+    languageOptions: {
+      parser: tsparser,
+      parserOptions: { project: "./tsconfig.json" },
+      globals: {
+        document: "readonly",
+        HTMLElement: "readonly",
+        HTMLInputElement: "readonly",
+        MutationObserver: "readonly",
+      },
+    },
+    rules: {
+      "import/no-extraneous-dependencies": "off", // @codemirror/* are externalized, not listed as deps
+      "@typescript-eslint/require-await": "error", // bot requires async methods to have await
+    },
+  },
+]);
+```
+
+Add `"lint": "eslint src/"` to package.json scripts. Run `npm run lint` before every commit and before submitting to obsidian-releases.
+
+**Key rules the bot enforces:**
+- `obsidianmd/ui/sentence-case` — all UI strings must use sentence case
+- `obsidianmd/commands/no-plugin-id-in-command-id` — command IDs must not include the plugin ID
+- `obsidianmd/commands/no-plugin-name-in-command-name` — command names must not include the plugin name
+- `obsidianmd/settings-tab/no-manual-html-headings` — use `new Setting(el).setName("...").setHeading()` not `createEl("h2")`
+- `obsidianmd/settings-tab/no-problematic-settings-headings` — avoid "General", "Settings", or the plugin name in headings
+- `@typescript-eslint/no-unsafe-assignment` — no untyped `any` assignments
+- `@typescript-eslint/require-await` — async methods must contain await; use `await super.onOpen()` in lifecycle overrides
+- Undescribed eslint-disable directives — if you must suppress a rule, include a reason after `--`
 
 ### Local Testing
 
@@ -95,7 +141,7 @@ const DEFAULTS: MySettings = { option: "default" };
 
 // In Plugin class:
 async loadSettings() {
-  this.settings = Object.assign({}, DEFAULTS, await this.loadData());
+  this.settings = Object.assign({}, DEFAULTS, await this.loadData() as Partial<MySettings>);
 }
 async saveSettings() { await this.saveData(this.settings); }
 ```
@@ -155,9 +201,13 @@ const filterField = StateField.define<DecorationSet>({
 // Register in Plugin.onload():
 this.registerEditorExtension([filterField]);
 
-// Dispatch effects to the CM editor:
-const cmView = (view.editor as any).cm as EditorView;
-cmView.dispatch({ effects: setFilter.of({ lines: [0, 5, 10] }) });
+// Access the CM editor. GOTCHA: `.cm` is undocumented and not in the public
+// types — it can be undefined (e.g. on mobile / legacy editor) and may break
+// across Obsidian versions. Always null-check, and prefer registerEditorExtension
+// + StateEffect dispatch over reaching for `.cm` when an extension can do the work.
+interface ObsidianEditorWithCM { cm?: EditorView; }
+const cmView = (view.editor as unknown as ObsidianEditorWithCM).cm;
+if (cmView) cmView.dispatch({ effects: setFilter.of({ lines: [0, 5, 10] }) });
 ```
 
 ### Injecting UI Above the Editor
@@ -165,7 +215,7 @@ cmView.dispatch({ effects: setFilter.of({ lines: [0, 5, 10] }) });
 To add a widget above the editor content (not inside it):
 
 ```typescript
-const editorContainer = (view as any).contentEl as HTMLElement;
+const editorContainer = view.contentEl;  // inherited from ItemView
 const containerEl = document.createElement("div");
 const cmEditor = editorContainer.querySelector(".cm-editor");
 if (cmEditor?.parentElement) {
@@ -185,7 +235,7 @@ div.createEl("button", { text: "Click", cls: "btn" });
 div.createSpan({ text: "label", cls: "label" });
 ```
 
-Never use `innerHTML` — violates plugin review guidelines and risks XSS.
+Never use `innerHTML`/`outerHTML`/`insertAdjacentHTML` — the review bot rejects them outright. Use the `createEl` helpers above, and `el.empty()` to clear children.
 
 ## Publishing
 
@@ -240,3 +290,15 @@ When building a plugin, fetch and read these pages to ensure compliance. Violati
 - **Using `innerHTML`** — use `createEl`/`createDiv` helpers
 - **Not wrapping events in `registerEvent`** — causes memory leaks on unload
 - **Storing view references directly** — use `getLeavesOfType()` to look up views
+- **Using `any` casts** — use `unknown` with typed interfaces (e.g., `view.editor as unknown as ObsidianEditorWithCM` instead of `view.editor as any`)
+- **Using `(view as any).contentEl`** — `MarkdownView` inherits `contentEl` from `ItemView`, use `view.contentEl` directly
+- **Using `fetch`/`axios` for network calls** — use Obsidian's `requestUrl` instead; `fetch` bypasses CORS handling and is flagged by the review bot
+- **Hardcoding vault or `.obsidian` paths** — use the `Vault`/`FileManager` API and `normalizePath`; absolute paths break on other machines and on mobile
+- **Untyped `loadData()` return** — cast as `Partial<MySettings>` to avoid unsafe any assignment
+- **Title Case in UI strings** — use sentence case everywhere: command names, ribbon tooltips, settings names/descriptions, dropdown options
+- **Plugin ID in command IDs** — Obsidian prefixes automatically, use `"toggle-filter"` not `"my-plugin-toggle-filter"`
+- **Plugin name in command names** — Obsidian shows it in the UI already, use `"Toggle filter"` not `"Toggle My Plugin"`
+- **`createEl("h2")` for settings headings** — use `new Setting(el).setName("...").setHeading()`
+- **Problematic settings headings** — don't use "General", "Settings", or the plugin name as a heading
+- **Async lifecycle methods without await** — `onOpen`/`onClose` must contain `await`; use `await super.onOpen()` if no other async work
+- **Undescribed eslint-disable comments** — always include a reason: `// eslint-disable-next-line rule -- reason`
